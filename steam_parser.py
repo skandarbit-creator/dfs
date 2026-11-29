@@ -667,20 +667,35 @@ class ThreadSafeSteamStickerParser:
         return orig, price
 
     def _sticker_price_by_overview(self, mhn: str, thread_id: int) -> float:
+        # Прямой запрос к стандартному endpoint /market/priceoverview/ —
+        # GetAssetPriceOverview через /market/actions не работает для стикеров
         try:
             params = {"appid": 730, "currency": self.config.steam_currency_id,
                       "market_hash_name": mhn}
-            url = ("https://steamcommunity.com/market/actions?q=GetAssetPriceOverview&qp="
-                   + quote(json.dumps([params], separators=(",", ":")), safe=""))
-            r = self.make_request(url, thread_id)
+            url = "https://steamcommunity.com/market/priceoverview/?" + urlencode(params)
+            referer = f"https://steamcommunity.com/market/listings/730/{quote(mhn, safe='')}"
+            r = self.make_request(url, thread_id, referer=referer)
             if not r:
                 return 0.0
-            data = r.json().get("data") or {}
-            for v in data.values():
-                if isinstance(v, dict):
-                    p = v.get("lowest_price") or v.get("median_price")
-                    if isinstance(p, (int, float)) and p > 0:
-                        return p / 100.0
+            data = r.json()
+            if not data.get("success"):
+                return 0.0
+            # lowest_price приходит как строка вида "$ 12.34" — парсим число
+            for key in ("lowest_price", "median_price"):
+                p = data.get(key)
+                if isinstance(p, str):
+                    cleaned = re.sub(r"[^\d.,]", "", p).replace(",", "")
+                    # если была десятичная запятая — приводим к точке
+                    cleaned = re.sub(r"[^\d.]", "", cleaned.replace(",", ".")) \
+                        if cleaned.count(",") == 1 and "." not in cleaned else cleaned
+                    try:
+                        val = float(cleaned) if cleaned else 0.0
+                    except ValueError:
+                        val = 0.0
+                    if val > 0:
+                        return val
+                elif isinstance(p, (int, float)) and p > 0:
+                    return p / 100.0
         except Exception:
             pass
         return 0.0
