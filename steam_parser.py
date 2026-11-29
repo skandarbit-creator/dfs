@@ -44,6 +44,10 @@ class Config:
 
     steam_currency_id: int = 1
 
+    # Фолбэк цены стикера через ISteamMarket/GetAssetPriceOverview (по market_hash_name),
+    # если G-группа стикера не найдена в cs2_G.json (например, после обновлений рынка)
+    priceoverview_fallback: bool = True
+
     min_request_delay: float = 3.0
     max_request_delay: float = 5.0
 
@@ -334,6 +338,8 @@ class ThreadSafeSteamStickerParser:
 
         self.weapons_min_price_db = self.load_weapons_min_price_db()
         self.groups = self.load_groups()
+        # Обратная карта: G-id -> market_hash_name (для фолбэка цен по новым стикерам)
+        self.groups_by_gid = {v: k for k, v in self.groups.items()}
 
         if not self.weapons_min_price_db:
             print("❌ weapons_min_price.json пуст или не найден")
@@ -633,25 +639,25 @@ class ThreadSafeSteamStickerParser:
             base, _ = split_market_hash_name(sticker_mhn)
             gid = self.groups.get(base)
 
-        if not gid:
-            with self.stickers_cache_lock:
-                self.stickers_cache[sticker_mhn] = ("$ 0", 0.0)
-                self.stickers_cache_dirty = True
-            return ("$ 0", 0.0)
-
-        url = self.build_listings_url(gid, start=0)
-        referer = self.build_listing_page_url(gid, None)
-        r = self.make_request(url, thread_id, referer=referer)
         price = 0.0
-        if r:
-            try:
-                data = r.json().get("data") or {}
-                listings = data.get("listings", [])
-                if listings:
-                    cheapest = min(listings, key=lambda l: l.get("unPrice", 0) + l.get("unFee", 0))
-                    price = (cheapest.get("unPrice", 0) + cheapest.get("unFee", 0)) / 100.0
-            except Exception:
-                pass
+        if gid:
+            url = self.build_listings_url(gid, start=0)
+            referer = self.build_listing_page_url(gid, None)
+            r = self.make_request(url, thread_id, referer=referer)
+            if r:
+                try:
+                    data = r.json().get("data") or {}
+                    listings = data.get("listings", [])
+                    if listings:
+                        cheapest = min(listings, key=lambda l: l.get("unPrice", 0) + l.get("unFee", 0))
+                        price = (cheapest.get("unPrice", 0) + cheapest.get("unFee", 0)) / 100.0
+                except Exception:
+                    pass
+        else:
+            # Стикеры из свежих обновлений могут отсутствовать в cs2_G.json —
+            # фолбэк через ISteamMarket/GetAssetPriceOverview по market_hash_name
+            if self.config.priceoverview_fallback:
+                price = self._sticker_price_by_overview(sticker_mhn, thread_id)
 
         orig = f"$ {price:,.2f}" if price > 0 else "$ 0"
         with self.stickers_cache_lock:
@@ -659,6 +665,40 @@ class ThreadSafeSteamStickerParser:
             self.stickers_cache_dirty = True
         time.sleep(self.config.sticker_delay)
         return orig, price
+
+    def _sticker_price_by_overview(self, mhn: str, thread_id: int) -> float:
+        # Прямой запрос к стандартному endpoint /market/priceoverview/ —
+        # GetAssetPriceOverview через /market/actions не работает для стикеров
+        try:
+            params = {"appid": 730, "currency": self.config.steam_currency_id,
+                      "market_hash_name": mhn}
+            url = "https://steamcommunity.com/market/priceoverview/?" + urlencode(params)
+            referer = f"https://steamcommunity.com/market/listings/730/{quote(mhn, safe='')}"
+            r = self.make_request(url, thread_id, referer=referer)
+            if not r:
+                return 0.0
+            data = r.json()
+            if not data.get("success"):
+                return 0.0
+            # lowest_price приходит как строка вида "$ 12.34" — парсим число
+            for key in ("lowest_price", "median_price"):
+                p = data.get(key)
+                if isinstance(p, str):
+                    cleaned = re.sub(r"[^\d.,]", "", p).replace(",", "")
+                    # если была десятичная запятая — приводим к точке
+                    cleaned = re.sub(r"[^\d.]", "", cleaned.replace(",", ".")) \
+                        if cleaned.count(",") == 1 and "." not in cleaned else cleaned
+                    try:
+                        val = float(cleaned) if cleaned else 0.0
+                    except ValueError:
+                        val = 0.0
+                    if val > 0:
+                        return val
+                elif isinstance(p, (int, float)) and p > 0:
+                    return p / 100.0
+        except Exception:
+            pass
+        return 0.0
 
     def resolve_sticker_prices(self, sticker_mhns: List[str], thread_id: int):
         counts = {}
